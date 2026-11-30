@@ -1,0 +1,5 @@
+{
+  "id": "102-majority-log-replication",
+  "title": "Nhân bản log theo đa số và sửa suffix phân kỳ",
+  "entrypoints": ["node.mts"]
+}
