@@ -1,0 +1,5 @@
+{
+  "id": "105-certificate-rotation",
+  "title": "Xoay vòng chứng chỉ với khoảng chồng lấn hữu hạn",
+  "entrypoints": ["pki.mts", "provider.mts", "gateway.mts"]
+}
