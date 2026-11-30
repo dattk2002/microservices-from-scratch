@@ -1,0 +1,5 @@
+{
+  "id": "104-authorization-code-pkce",
+  "title": "Authorization Code với PKCE S256",
+  "entrypoints": ["auth.mts", "client.mts", "resource.mts", "run.mts"]
+}
