@@ -61,18 +61,18 @@ class CourseTests(unittest.TestCase):
             (self.root / 'curriculum.json').write_text(json.dumps(entries))
             with self.assertRaises(ValueError): next_lesson(self.root)
 
-    def test_one_hundred_lesson_curriculum_is_finite_and_validates_its_tail(self):
-        entries = [dict(self.lesson, id=f'{number:02d}-lesson') for number in range(1, 101)]
+    def test_one_hundred_five_lesson_curriculum_is_finite_and_validates_its_tail(self):
+        entries = [dict(self.lesson, id=f'{number:02d}-lesson') for number in range(1, 106)]
         (self.root / 'curriculum.json').write_text(json.dumps(entries))
         try:
             selected = next_lesson(self.root)
         except ValueError as error:
-            self.fail(f'Authorized finite 100-lesson curriculum was rejected: {error}')
+            self.fail(f'Authorized finite 105-lesson curriculum was rejected: {error}')
         self.assertEqual(selected, entries[0])
         invalid_tail = [*entries[:-1], dict(entries[-1], requirements=[])]
         (self.root / 'curriculum.json').write_text(json.dumps(invalid_tail))
         with self.assertRaises(ValueError): next_lesson(self.root)
-        (self.root / 'curriculum.json').write_text(json.dumps([*entries, dict(self.lesson, id='101-lesson')]))
+        (self.root / 'curriculum.json').write_text(json.dumps([*entries, dict(self.lesson, id='106-lesson')]))
         with self.assertRaisesRegex(ValueError, 'Invalid finite curriculum'): next_lesson(self.root)
 
     def test_lesson_100_manifest_and_exhaustion_are_supported(self):
@@ -86,12 +86,44 @@ class CourseTests(unittest.TestCase):
         except ValueError as error:
             self.fail(f'Authorized lesson 100 was rejected: {error}')
 
-    def test_lesson_identifier_does_not_expand_beyond_100(self):
-        for identifier in ['101-worker', '999-worker', '0100-worker', '../100-worker', '100-worker/../other']:
+    def test_lesson_identifier_does_not_expand_beyond_105(self):
+        for identifier in ['106-worker', '999-worker', '0101-worker', '../105-worker', '105-worker/../other']:
             with self.subTest(identifier=identifier):
                 (self.root / 'curriculum.json').write_text(json.dumps([dict(self.lesson, id=identifier)]))
                 with self.assertRaises(ValueError): next_lesson(self.root)
                 with self.assertRaisesRegex(ValueError, '^Invalid lesson id$'): daily.lesson_files(self.root, identifier)
+
+    def select_authorized(self):
+        try:
+            return next_lesson(self.root)
+        except ValueError as error:
+            self.fail(f'Authorized curriculum or lesson was rejected: {error}')
+
+    def test_authorized_101_and_105_manifests_are_supported(self):
+        for identifier in ['101-atomic-json-patch', '105-certificate-rotation']:
+            with self.subTest(identifier=identifier):
+                self.lesson = dict(self.lesson, id=identifier)
+                (self.root / 'curriculum.json').write_text(json.dumps([self.lesson]))
+                self.assertEqual(self.select_authorized(), self.lesson)
+                self.complete_lesson()
+                paths = [path for path in self.paths() if path.startswith(f'lessons/{identifier}/')]
+                validate_lesson_changes(self.root, identifier, paths)
+                self.assertIsNone(self.select_authorized())
+
+    def test_selects_101_then_105_then_stops_after_the_authorized_tail(self):
+        entries = [dict(self.lesson, id=f'{number:02d}-lesson') for number in range(1, 106)]
+        (self.root / 'curriculum.json').write_text(json.dumps(entries))
+        for entry in entries[:100]:
+            self.lesson = entry
+            self.complete_lesson()
+        self.assertEqual(self.select_authorized(), entries[100])
+        for entry in entries[100:104]:
+            self.lesson = entry
+            self.complete_lesson()
+        self.assertEqual(self.select_authorized(), entries[104])
+        self.lesson = entries[104]
+        self.complete_lesson()
+        self.assertIsNone(self.select_authorized())
 
     def test_partial_later_lesson_blocks_even_when_first_is_missing(self):
         later = dict(self.lesson, id='02-later')

@@ -1,0 +1,5 @@
+{
+  "id": "101-atomic-json-patch",
+  "title": "JSON Patch nguyên tử và JSON Pointer",
+  "entrypoints": ["store.mts", "gateway.mts"]
+}
