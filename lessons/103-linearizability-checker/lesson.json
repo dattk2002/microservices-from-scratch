@@ -1,0 +1,5 @@
+{
+  "id": "103-linearizability-checker",
+  "title": "Kiểm chứng linearizability từ lịch sử HTTP",
+  "entrypoints": ["register.mts", "gateway.mts", "observer.mts"]
+}
