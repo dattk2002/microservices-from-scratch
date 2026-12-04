@@ -2,7 +2,7 @@
 
 Chủ repo đã cho phép lịch09:15 Asia/Ho_Chi_Minh làm một bài tiếp theo trong
 `curriculum.json`, có PR và squash merge sau test/review/CI đạt. Lộ trình hữu
-hạn105 bài (bổ sung bài13–15 ngày2026-11-02 và bài16–20 theo yêu cầu chạy thêm
+hạn110 bài (bổ sung bài13–15 ngày2026-11-02 và bài16–20 theo yêu cầu chạy thêm
 năm bài ngày2026-11-03 và bài21–25 theo yêu cầu đã chốt ngày2026-11-04
 của chủ repo; bài26–30 theo yêu cầu chạy năm bài ngày2026-11-05 và bài31–35 theo yêu cầu chạy năm bài ngày2026-11-06 và bài36–40 theo yêu cầu chạy tiếp năm bài ngày2026-11-08 và bài41–45 theo yêu cầu chạy năm bài ngày2026-11-09 và bài46–50 theo yêu cầu chạy năm bài ngày2026-11-10 và bài51–55 theo yêu cầu chạy tiếp năm bài ngày2026-11-11 và bài56–60 theo yêu cầu chạy năm bài ngày2026-11-12 và bài61–65 theo yêu cầu chạy năm bài ngày2026-11-13 và bài66–70 theo yêu cầu thêm năm bài mới ngày2026-11-16; bài71–75 ngày2026-11-17 và bài76–80 theo yêu cầu chạy tiếp năm bài ngày2026-11-18);
 không tự gia hạn,
@@ -100,3 +100,5 @@ Ngày 2026-11-24, chủ repo xác nhận thêm đúng năm bài 91–95: thươn
 Ngày 2026-11-28, chủ repo xác nhận thêm đúng năm bài 96–100: danh tính dịch vụ bằng mTLS, kiểm soát luồng HTTP/2, DNS cache theo TTL, WebSocket có giới hạn và heartbeat, và worker threads với hàng đợi CPU có giới hạn. Lộ trình hữu hạn 100 bài, không tự gia hạn. Controller hỗ trợ riêng mã bài 100 bên cạnh mã hai chữ số; không nhận mã ba chữ số khác. Bài 96 được kiểm tra, review và push trước khi triển khai bài 97. Giữ nguyên ngân sách toàn bộ tsc + test Docker 360 giây cùng deadline request/test và giới hạn CPU/RAM/PID/cô lập.
 
 Ngày 2026-11-30, chủ repo duyệt đúng năm bài 101–105: JSON Patch nguyên tử, nhân bản log theo đa số trong leader epoch cố định, kiểm chứng linearizability, Authorization Code với PKCE S256, và xoay vòng chứng chỉ có overlap hữu hạn. Thiết kế và kế hoạch trong docs/superpowers/ được duyệt trước triển khai. Lộ trình hữu hạn 105 bài; ID chỉ mở thêm 101–105, không nhận 106 hoặc mã ba chữ số khác. Giữ nguyên ngân sách toàn bộ Docker 360 giây cùng mọi deadline request/test và CPU/RAM/PID/cô lập. Bài 101 phải được test, review và push trước khi author bài 102–105; mỗi PR một bài, CI đúng head và squash có Codex credit.
+
+Ngày 2026-12-02, chủ repo cho phép thực hiện đúng năm bài 106–110 theo thiết kế đã review: JWT/JWKS và rollover, DPoP, token introspection/revocation, token exchange/delegation và device authorization. Lộ trình hữu hạn110 bài, không tự gia hạn; bài111 vẫn bị từ chối. Bài106 được kiểm tra, review và push trước khi author107–110 bắt đầu. Giữ nguyên Docker360 giây, deadline request/test và giới hạn CPU/RAM/PID/cô lập.
