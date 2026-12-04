@@ -1,0 +1,5 @@
+{
+  "id": "106-jwt-jwks-validation",
+  "title": "JWT/JWKS và rollover có thứ tự",
+  "entrypoints": ["issuer.mts", "resource.mts", "run.mts"]
+}

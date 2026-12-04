@@ -61,18 +61,18 @@ class CourseTests(unittest.TestCase):
             (self.root / 'curriculum.json').write_text(json.dumps(entries))
             with self.assertRaises(ValueError): next_lesson(self.root)
 
-    def test_one_hundred_five_lesson_curriculum_is_finite_and_validates_its_tail(self):
-        entries = [dict(self.lesson, id=f'{number:02d}-lesson') for number in range(1, 106)]
+    def test_one_hundred_ten_lesson_curriculum_is_finite_and_validates_its_tail(self):
+        entries = [dict(self.lesson, id=f'{number:02d}-lesson') for number in range(1, 111)]
         (self.root / 'curriculum.json').write_text(json.dumps(entries))
         try:
             selected = next_lesson(self.root)
         except ValueError as error:
-            self.fail(f'Authorized finite 105-lesson curriculum was rejected: {error}')
+            self.fail(f'Authorized finite 110-lesson curriculum was rejected: {error}')
         self.assertEqual(selected, entries[0])
         invalid_tail = [*entries[:-1], dict(entries[-1], requirements=[])]
         (self.root / 'curriculum.json').write_text(json.dumps(invalid_tail))
         with self.assertRaises(ValueError): next_lesson(self.root)
-        (self.root / 'curriculum.json').write_text(json.dumps([*entries, dict(self.lesson, id='106-lesson')]))
+        (self.root / 'curriculum.json').write_text(json.dumps([*entries, dict(self.lesson, id='111-lesson')]))
         with self.assertRaisesRegex(ValueError, 'Invalid finite curriculum'): next_lesson(self.root)
 
     def test_lesson_100_manifest_and_exhaustion_are_supported(self):
@@ -86,8 +86,8 @@ class CourseTests(unittest.TestCase):
         except ValueError as error:
             self.fail(f'Authorized lesson 100 was rejected: {error}')
 
-    def test_lesson_identifier_does_not_expand_beyond_105(self):
-        for identifier in ['106-worker', '999-worker', '0101-worker', '../105-worker', '105-worker/../other']:
+    def test_lesson_identifier_does_not_expand_beyond_110(self):
+        for identifier in ['111-worker', '999-worker', '0101-worker', '0106-worker', '../105-worker', '105-worker/../other', '../110-worker', '110-worker/../other']:
             with self.subTest(identifier=identifier):
                 (self.root / 'curriculum.json').write_text(json.dumps([dict(self.lesson, id=identifier)]))
                 with self.assertRaises(ValueError): next_lesson(self.root)
@@ -99,8 +99,8 @@ class CourseTests(unittest.TestCase):
         except ValueError as error:
             self.fail(f'Authorized curriculum or lesson was rejected: {error}')
 
-    def test_authorized_101_and_105_manifests_are_supported(self):
-        for identifier in ['101-atomic-json-patch', '105-certificate-rotation']:
+    def test_authorized_101_105_106_and_110_manifests_are_supported(self):
+        for identifier in ['101-atomic-json-patch', '105-certificate-rotation', '106-jwt-jwks-validation', '110-device-authorization']:
             with self.subTest(identifier=identifier):
                 self.lesson = dict(self.lesson, id=identifier)
                 (self.root / 'curriculum.json').write_text(json.dumps([self.lesson]))
@@ -122,6 +122,21 @@ class CourseTests(unittest.TestCase):
             self.complete_lesson()
         self.assertEqual(self.select_authorized(), entries[104])
         self.lesson = entries[104]
+        self.complete_lesson()
+        self.assertIsNone(self.select_authorized())
+
+    def test_selects_106_then_110_then_stops_at_authorized_tail(self):
+        entries = [dict(self.lesson, id=f'{number:02d}-lesson') for number in range(1, 111)]
+        (self.root / 'curriculum.json').write_text(json.dumps(entries))
+        for entry in entries[:105]:
+            self.lesson = entry
+            self.complete_lesson()
+        self.assertEqual(self.select_authorized(), entries[105])
+        for entry in entries[105:109]:
+            self.lesson = entry
+            self.complete_lesson()
+        self.assertEqual(self.select_authorized(), entries[109])
+        self.lesson = entries[109]
         self.complete_lesson()
         self.assertIsNone(self.select_authorized())
 
