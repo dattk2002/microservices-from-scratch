@@ -1,0 +1,4 @@
+{
+  "id": "107-dpop-bound-access",
+  "entrypoints": ["auth.mts", "resource.mts", "run.mts"]
+}
