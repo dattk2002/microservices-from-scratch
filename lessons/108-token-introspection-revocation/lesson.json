@@ -1,0 +1,5 @@
+{
+  "id": "108-token-introspection-revocation",
+  "title": "Opaque token, durable revoke và bounded cache",
+  "entrypoints": ["auth.mts", "resource.mts", "run.mts"]
+}
