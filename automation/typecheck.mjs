@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const chunkSize = 200;
+const chunkSize = 50;
 const script = fileURLToPath(import.meta.url);
 
 function runChild(mode, assignment) {

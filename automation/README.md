@@ -59,7 +59,7 @@ tài khoản; không cần đặt API key trong repo/crontab.
 và mô-đun được import. Sau bước kiểm tra cấu hình, cú pháp và khai báo toàn cục,
 `automation/typecheck.mjs` chạy tuần tự từng tiến trình Node với giới hạn heap 320 MiB.
 Mỗi tiến trình nạp lại cùng chương trình, đối chiếu danh sách tệp rồi kiểm tra kiểu
-cho tối đa 200 tệp. Cách này giữ được khai báo toàn cục giữa các bài và giải phóng
+cho tối đa 50 tệp. Cách này giữ được khai báo toàn cục giữa các bài và giải phóng
 bộ nhớ của trình kiểm tra kiểu sau mỗi nhóm.
 
 ## Kiểm tra và dừng
