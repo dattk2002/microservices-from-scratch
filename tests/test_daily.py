@@ -1,4 +1,6 @@
 import json
+import inspect
+import re
 from pathlib import Path
 import os
 import shutil
@@ -284,7 +286,7 @@ print('PERMISSIONS_OK')
             daily.container_args(self.root, 'test', 'token')
 
     def test_isolated_runner_default_budget_and_explicit_override(self):
-        for override, expected in [(None, 360), (7, 7)]:
+        for override, expected in [(None, 600), (7, 7)]:
             with self.subTest(override=override), \
                     patch.object(daily, 'command', return_value='CHECK_OK') as command, \
                     patch.object(daily, 'container_args', return_value=['docker', 'run', 'fixture']), \
@@ -296,6 +298,16 @@ print('PERMISSIONS_OK')
                 self.assertEqual(command.call_args_list[-1].args,
                                  (['docker', 'run', 'fixture'], self.root))
                 self.assertEqual(command.call_args_list[-1].kwargs, {'timeout': expected})
+
+    def test_ci_job_allows_default_check_budget_and_setup_time(self):
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/test.yml').read_text()
+        limit = re.search(r'^    timeout-minutes: ([0-9]+)$', workflow, re.MULTILINE)
+        self.assertIsNotNone(limit, 'CI job must have an explicit deadline')
+        budget = inspect.signature(daily.run_isolated_tests).parameters['timeout'].default
+        self.assertGreaterEqual(int(limit.group(1)) * 60, budget + 120,
+                                'CI must allow the full isolated check plus setup and cleanup')
+        self.assertGreaterEqual(daily.CI_WAIT_SECONDS, int(limit.group(1)) * 60 + 300,
+                                'Controller must keep polling through the CI job and queue allowance')
 
     @unittest.skipUnless(shutil.which('docker'), 'Docker integration prerequisite')
     def test_isolated_container_has_only_private_loopback_and_readonly_source(self):

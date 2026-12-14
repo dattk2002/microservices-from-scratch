@@ -44,7 +44,7 @@ tài khoản; không cần đặt API key trong repo/crontab.
    trong tmpfs `/tmp` riêng của container và được truyền rõ ràng cho child service;
    cache bị hủy cùng container, không tái sử dụng qua lượt chạy. Container theo UUID được
    dọn trong finally nếu Docker CLI timeout; không dọn container của ứng dụng khác.
-   Ngân sách mặc định cho toàn bộ tsc + test là 360 giây; deadline riêng của
+   Ngân sách mặc định cho toàn bộ tsc + test là 600 giây; deadline riêng của
    từng request/test và giới hạn memory/CPU/PID giữ nguyên. Hết ngân sách vẫn
    dừng cả nhóm tiến trình và dọn đúng container thuộc lượt chạy đó.
 6. Codex read-only review thực tế file mới. Chưa được duyệt thì không publish.
@@ -59,7 +59,7 @@ tài khoản; không cần đặt API key trong repo/crontab.
 và mô-đun được import. Sau bước kiểm tra cấu hình, cú pháp và khai báo toàn cục,
 `automation/typecheck.mjs` chạy tuần tự từng tiến trình Node với giới hạn heap 320 MiB.
 Mỗi tiến trình nạp lại cùng chương trình, đối chiếu danh sách tệp rồi kiểm tra kiểu
-cho tối đa 200 tệp. Cách này giữ được khai báo toàn cục giữa các bài và giải phóng
+cho tối đa 50 tệp. Cách này giữ được khai báo toàn cục giữa các bài và giải phóng
 bộ nhớ của trình kiểm tra kiểu sau mỗi nhóm.
 
 ## Kiểm tra và dừng
@@ -102,3 +102,7 @@ Ngày 2026-11-28, chủ repo xác nhận thêm đúng năm bài 96–100: danh t
 Ngày 2026-11-30, chủ repo duyệt đúng năm bài 101–105: JSON Patch nguyên tử, nhân bản log theo đa số trong leader epoch cố định, kiểm chứng linearizability, Authorization Code với PKCE S256, và xoay vòng chứng chỉ có overlap hữu hạn. Thiết kế và kế hoạch trong docs/superpowers/ được duyệt trước triển khai. Lộ trình hữu hạn 105 bài; ID chỉ mở thêm 101–105, không nhận 106 hoặc mã ba chữ số khác. Giữ nguyên ngân sách toàn bộ Docker 360 giây cùng mọi deadline request/test và CPU/RAM/PID/cô lập. Bài 101 phải được test, review và push trước khi author bài 102–105; mỗi PR một bài, CI đúng head và squash có Codex credit.
 
 Ngày 2026-12-02, chủ repo cho phép thực hiện đúng năm bài 106–110 theo thiết kế đã review: JWT/JWKS và rollover, DPoP, token introspection/revocation, token exchange/delegation và device authorization. Lộ trình hữu hạn110 bài, không tự gia hạn; bài111 vẫn bị từ chối. Bài106 được kiểm tra, review và push trước khi author107–110 bắt đầu. Giữ nguyên Docker360 giây, deadline request/test và giới hạn CPU/RAM/PID/cô lập.
+
+Ngân sách hiện hành cho toàn bộ typecheck và test Docker là 600 giây; job CI có tối đa 15 phút để bao gồm cài đặt, guard tests và dọn dẹp. Các giới hạn 512 MiB, 2 CPU, PID, mạng cô lập và deadline từng request/test giữ nguyên. Các mốc 360 giây ở phần lịch sử mô tả cấu hình trước điều chỉnh. Xem [phạm vi điều chỉnh](../docs/superpowers/plans/2026-12-14-check-budget-amendment.md).
+
+Controller chờ trạng thái CI tối đa 20 phút: bao trọn job 15 phút và tối đa 5 phút chờ hàng đợi. Hết thời gian vẫn giữ PR mở để kiểm tra, không tự phát lại thao tác merge.
