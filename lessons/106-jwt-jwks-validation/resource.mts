@@ -1,23 +1,34 @@
 import { SCOPE, json, nowSeconds, origin } from './contract.mts';
 import { liveClaimsAt, parseAccess, readJwks, verifyParsed } from './jose.mts';
-import { Fault, failure, launch, outbound, response } from './transport.mts';
+import { Fault, deadline, failure, launch, outbound, response } from './transport.mts';
+
+export function upstreamError(error: unknown, end: number) {
+  const timedOut = error instanceof Fault ? error.status === 504 : performance.now() >= end;
+  return timedOut ? {status: 504, code: 'timeout'} : {status: 502, code: 'upstream_failure'};
+}
 
 function main(): void {
   const jwksUrl = new URL('/jwks', origin(process.env.ISSUER_ORIGIN));
   let inFlight = 0;
   launch('resource', {
-    '/value': {method: 'GET', handle: async ({res, headers, signal, end}) => {
+    '/value': {method: 'GET', handle: async ({res, headers, signal}) => {
       const invalid = () => failure(res, 401, 'invalid_token', {'WWW-Authenticate': 'Bearer error="invalid_token"'});
       const match = /^Bearer +([A-Za-z0-9_.-]+)$/i.exec(headers.get('authorization') ?? '');
       const token = match?.[1] ? parseAccess(match[1], nowSeconds()) : undefined;
       if (!token) return invalid();
       if (inFlight >= 8) return failure(res, 503, 'busy');
       inFlight++;
+      const end = deadline();
       try {
-        const peer = await outbound(jwksUrl, {method: 'GET', signal, end, statuses: [200]});
-        const keys = readJwks(json(peer.text));
-        const claims = verifyParsed(token, keys);
-        if (performance.now() >= end) return failure(res, 504, 'timeout');
+        const checked: {claims: ReturnType<typeof verifyParsed>} = {claims: undefined};
+        await outbound(jwksUrl, {
+          method: 'GET', signal, end, statuses: [200],
+          inspect(peer) {
+            const keys = readJwks(json(peer.text));
+            checked.claims = verifyParsed(token, keys);
+          },
+        });
+        const claims = checked.claims;
         if (signal.aborted) return;
         if (!claims || !liveClaimsAt(claims, nowSeconds())) return invalid();
         if (claims.scope !== SCOPE) {
@@ -26,8 +37,8 @@ function main(): void {
         response(res, 200, {value: 'authorized'});
       } catch (error) {
         if (signal.aborted) return;
-        if (performance.now() >= end || (error instanceof Fault && error.status === 504)) return failure(res, 504, 'timeout');
-        failure(res, 502, 'upstream_failure');
+        const {status, code} = upstreamError(error, end);
+        failure(res, status, code);
       } finally {
         inFlight--;
       }

@@ -1,16 +1,23 @@
+import {upstreamError} from '../resource.mts';
+import {Fault} from '../transport.mts';
+import {Wire as FramedWire, outbound as profileOutbound, deadline as profileDeadline} from '../transport.mts';
+import {origin as checkedPeerOrigin} from '../contract.mts';
+import {cleanupStack, waitInScope} from './fixture.mts';
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign } from 'node:crypto';
+import { channel } from 'node:diagnostics_channel';
+import { once } from 'node:events';
+import { ClientRequest } from 'node:http';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { test } from 'node:test';
-import { setTimeout as delay } from 'node:timers/promises';
+import { test, type TestContext } from 'node:test';
 import { exact, json } from '../contract.mts';
-import { liveClaimsAt, readJwks, signAccess, verifyAccess, verifySigned } from '../jose.mts';
+import { liveClaimsAt, parseAccess, readJwks, signAccess, verifyAccess, verifySigned } from '../jose.mts';
 import * as cli from '../run.mts';
 import { installFirstRequestGate, framing, requestTarget, Wire } from '../transport.mts';
 import { transition, type RotationState } from '../rotation.mts';
-import { at, child, firstFailure, peer, raw, request, until } from './fixture.mts';
+import { at, child, cleanup, firstFailure, ownedWait, peer, raw, request, until, type Later } from './fixture.mts';
 
 test('unit: publish precedes sign and retirement waits for the maximum old expiry', () => {
   const initial: RotationState = { active: 'old', published: ['old'], maxOldExp: 42 };
@@ -83,6 +90,14 @@ test('unit: verifies the original bytes and rejects inputs outside the access-to
   };
   assert.equal(verifySigned(compact(header, '{"aud":0}'), keys, 41), undefined);
   assert.equal(lookups, 0, 'Invalid local claims must fail before key selection');
+});
+
+test('unit: access token parsing admits only rollout key IDs', () => {
+  const now = 100;
+  const tokenFor = (kid: string) => testToken('read:value', 30, now, kid).token;
+  assert.equal(parseAccess(tokenFor('old'), now)?.kid, 'old');
+  assert.equal(parseAccess(tokenFor('new'), now)?.kid, 'new');
+  assert.equal(parseAccess(tokenFor('unexpected'), now), undefined);
 });
 
 test('unit: JWKS validation checks every own key', () => {
@@ -173,7 +188,7 @@ test('unit: CLI rejects a declared lifetime that contradicts the JWT', () => {
   const body = {access_token: token, token_type: 'Bearer', expires_in: 2, scope: 'read:value'};
   assert.equal(cli.readIssuedToken(JSON.stringify(body), headers, 100), token);
   assert.throws(() => cli.readIssuedToken(JSON.stringify({...body, expires_in: 30}), headers, 100),
-    /Invalid access token/);
+    error => error instanceof Fault && error.status === 502);
 });
 
 test('unit: CLI accepts only key IDs issued by the lesson issuer', () => {
@@ -182,7 +197,7 @@ test('unit: CLI accepts only key IDs issued by the lesson issuer', () => {
     const {token} = testToken('read:value', 30, 100, kid);
     const body = JSON.stringify({access_token: token, token_type: 'Bearer', expires_in: 30, scope: 'read:value'});
     if (kid === 'old' || kid === 'new') assert.equal(cli.readIssuedToken(body, headers, 100), token);
-    else assert.throws(() => cli.readIssuedToken(body, headers, 100), /Invalid access token/);
+    else assert.throws(() => cli.readIssuedToken(body, headers, 100), error => error instanceof Fault && error.status === 502);
   }
 });
 
@@ -411,6 +426,24 @@ test('unit: first request boundary excludes later bytes and requires valid chunk
   }
 });
 
+function temporaryRoot(t: TestContext, prefix: string) {
+  let pending: Promise<string> | undefined;
+  cleanup(t, async () => {
+    const root = await pending?.then(path => path, () => undefined);
+    if (root !== undefined) await rm(root, {recursive: true, force: true});
+  });
+  return pending = mkdtemp(join(tmpdir(), prefix));
+}
+
+async function joinRequests<T extends readonly unknown[]>(pending: T): Promise<{[K in keyof T]: Awaited<T[K]>}>;
+async function joinRequests(pending: readonly unknown[]) {
+  const settled = await Promise.allSettled(pending);
+  return settled.map(result => {
+    if (result.status === 'rejected') throw result.reason;
+    return result.value;
+  });
+}
+
 function wire(body: string | Buffer, status = '200 OK', extra = '', version = '1.1'): Buffer {
   return Buffer.concat([
     Buffer.from(`HTTP/${version} ${status}\r\nContent-Type: application/json;charset=utf-8\r\nContent-Length: ${Buffer.byteLength(body)}\r\n${extra}\r\n`),
@@ -426,8 +459,7 @@ test('integration: imports stay silent with invalid environment', async t => {
 });
 
 test('integration: key initialization stays loadable under restrictive umasks', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'lesson106-umask-'));
-  t.after(() => rm(root, {recursive: true, force: true}));
+  const root = await temporaryRoot(t, 'lesson106-umask-');
   for (const mask of ['0o400', '0o777']) {
     const KEY_DIR = join(root, mask);
     const init = await child(t, ['--import', 'data:text/javascript,process.umask(' + mask + ')',
@@ -440,26 +472,34 @@ test('integration: key initialization stays loadable under restrictive umasks', 
 });
 
 test('integration: independent issuer, verifier and CLI follow ordered rollover', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'lesson106-'));
-  t.after(() => rm(root, {recursive: true, force: true}));
+  const root = await temporaryRoot(t, 'lesson106-');
   const KEY_DIR = join(root, 'keys');
   assert.equal((await child(t, ['issuer.mts', '--init', KEY_DIR]).result()).code, 0);
   const issuer = await child(t, ['issuer.mts'], {KEY_DIR, DEMO_CONTROL: '1', TOKEN_TTL_SECONDS: '2'}).port('issuer');
+  const literalIssue = await request(t, issuer, '/issue', {body: '{}'});
+  assert.equal(literalIssue.status, 200);
+  assert.ok(exact(literalIssue.value, ['access_token', 'token_type', 'expires_in', 'scope']));
+  assert.equal(literalIssue.value.expires_in, 2);
+  assert.equal(typeof literalIssue.value.access_token, 'string');
+  assert.ok(typeof literalIssue.value.access_token === 'string');
+  const literalClaims = parseAccess(literalIssue.value.access_token, Math.floor(Date.now() / 1000));
+  assert.ok(literalClaims);
+  assert.equal(literalClaims.claims.exp - literalClaims.claims.iat, 2);
   const ISSUER_ORIGIN = at(issuer);
   const resource = await child(t, ['resource.mts'], {ISSUER_ORIGIN}).port('resource');
   assert.deepEqual(await child(t, ['run.mts'], {ISSUER_ORIGIN, RESOURCE_ORIGIN: at(resource)}).result(),
     {code: 0, stdout: '{"value":"authorized"}\n', stderr: ''});
 
   const jwksKids = async () => {
-    const {status, value} = await request(issuer, '/jwks');
+    const {status, value} = await request(t, issuer, '/jwks');
     assert.equal(status, 200);
     return [...readJwks(value).keys()];
   };
   assert.deepEqual(await jwksKids(), ['old']);
-  const rotate = (action: string) => request(issuer, '/rotation', {body: JSON.stringify({action})});
+  const rotate = (action: string) => request(t, issuer, '/rotation', {body: JSON.stringify({action})});
   assert.equal((await rotate('sign-new')).status, 409);
-  assert.equal((await request(issuer, '/rotation', {body: '{"action":{"toString":null}}'})).status, 400);
-  const oldResponse = await request(issuer, '/issue', {body: '{}'});
+  assert.equal((await request(t, issuer, '/rotation', {body: '{"action":{"toString":null}}'})).status, 400);
+  const oldResponse = await request(t, issuer, '/issue', {body: '{}'});
   assert.equal(oldResponse.headers.get('cache-control'), 'no-store');
   const old = issued(oldResponse.value);
   assert.equal(tokenKid(old), 'old');
@@ -467,50 +507,63 @@ test('integration: independent issuer, verifier and CLI follow ordered rollover'
   assert.deepEqual(await jwksKids(), ['old', 'new']);
   assert.deepEqual((await rotate('sign-new')).value, {active: 'new', published: ['old', 'new']});
   assert.equal((await rotate('retire-old')).status, 409);
-  const next = issued((await request(issuer, '/issue', {body: '{}'})).value);
+  const next = issued((await request(t, issuer, '/issue', {body: '{}'})).value);
   assert.equal(tokenKid(next), 'new');
-  const both = await Promise.all([old, next].map(token => request(resource, '/value', {token})));
+  const both = await joinRequests([old, next].map(token => request(t, resource, '/value', {token})));
   for (const result of both) assert.deepEqual(result.value, {value: 'authorized'});
 
   const cutoff = performance.now() + 3200;
   for (;;) {
-    const result = await request(resource, '/value', {token: old});
+    const result = await request(t, resource, '/value', {token: old});
     if (result.status === 401) break;
     assert.equal(result.status, 200);
     assert.ok(performance.now() < cutoff);
-    await delay(25);
+    await ownedWait(t, 25);
   }
-  const fresh = issued((await request(issuer, '/issue', {body: '{}'})).value);
+  const fresh = issued((await request(t, issuer, '/issue', {body: '{}'})).value);
   assert.equal(tokenKid(fresh), 'new');
   assert.deepEqual((await rotate('retire-old')).value, {active: 'new', published: ['new']});
   assert.deepEqual(await jwksKids(), ['new']);
-  assert.deepEqual((await request(issuer, '/status')).value, {active: 'new', published: ['new']});
-  assert.deepEqual((await request(resource, '/value', {token: fresh})).value, {value: 'authorized'});
+  assert.deepEqual((await request(t, issuer, '/status')).value, {active: 'new', published: ['new']});
+  assert.deepEqual((await request(t, resource, '/value', {token: fresh})).value, {value: 'authorized'});
 });
 
 test('integration: resource rejects malformed compact tokens before fetching JWKS', async t => {
   const {token, jwks} = testToken();
-  const upstream = await peer(t, socket => socket.end(wire(JSON.stringify(jwks))));
+  const upstream = await peer(t, socket => { socket.end(wire(JSON.stringify(jwks))); });
   const port = await child(t, ['resource.mts'], {ISSUER_ORIGIN: at(upstream.port)}).port('resource');
   const [header, payload, signature] = token.split('.');
   const duplicate = Buffer.from('{"alg":"ES256","typ":"at+jwt","kid":"old","k\\u0069d":"old"}').toString('base64url');
   for (const invalid of [
     'invalid', token + '.', duplicate + '.' + payload + '.' + signature,
     header + '.e30.' + signature,
+    testToken('read:value', 30, undefined, 'unexpected').token,
   ]) {
-    const result = await request(port, '/value', {token: invalid});
+    const result = await request(t, port, '/value', {token: invalid});
     assert.equal(result.status, 401);
     assert.deepEqual(result.value, {error: {code: 'invalid_token', message: 'invalid_token'}});
     assert.equal(result.headers.get('www-authenticate'), 'Bearer error="invalid_token"');
   }
   assert.equal(upstream.requests(), 0);
-  assert.equal((await request(port, '/value', {token})).status, 200);
+  const missing = testToken('read:value', 30, undefined, 'new').token;
+  assert.equal((await request(t, port, '/value', {token: missing})).status, 401);
+  assert.equal(upstream.requests(), 1);
+  assert.equal((await request(t, port, '/value', {token})).status, 200);
+  assert.equal(upstream.requests(), 2);
+});
+
+test('integration: request fixture preserves an empty query delimiter on the wire', async t => {
+  const upstream = await peer(t, (socket, input) => {
+    assert.match(input, /^GET \/value\? HTTP\/1\.1\r\n/);
+    socket.end(wire('{}'));
+  });
+  assert.equal((await request(t, upstream.port, '/value?')).status, 200);
   assert.equal(upstream.requests(), 1);
 });
 
 test('integration: origin and absolute targets accept the same local localhost authority', async t => {
   const {token, jwks} = testToken();
-  const upstream = await peer(t, socket => socket.end(wire(JSON.stringify(jwks))));
+  const upstream = await peer(t, socket => { socket.end(wire(JSON.stringify(jwks))); });
   const port = await child(t, ['resource.mts'], {ISSUER_ORIGIN: at(upstream.port)}).port('resource');
   const host = 'localhost:' + port;
   for (const target of ['/value', 'http://' + host + '/value']) {
@@ -523,7 +576,7 @@ test('integration: origin and absolute targets accept the same local localhost a
 });
 
 test('integration: CLI rejects an unsupported issuer key ID before visiting the resource', async t => {
-  const resource = await peer(t, socket => socket.end(wire('{"value":"authorized"}')));
+  const resource = await peer(t, socket => { socket.end(wire('{"value":"authorized"}')); });
   let accessToken = '';
   const issuer = await peer(t, socket => {
     const body = JSON.stringify({access_token: accessToken, token_type: 'Bearer', expires_in: 30, scope: 'read:value'});
@@ -541,7 +594,7 @@ test('integration: CLI rejects an unsupported issuer key ID before visiting the 
 test('integration: CLI does not forward canonical segments with invalid decoded JSON or claims', async t => {
   const {token} = testToken();
   const [header, payload, signature] = token.split('.');
-  const resource = await peer(t, socket => socket.end(wire('{"value":"authorized"}')));
+  const resource = await peer(t, socket => { socket.end(wire('{"value":"authorized"}')); });
   let accessToken = '';
   const issuer = await peer(t, socket => {
     const body = JSON.stringify({access_token: accessToken, token_type: 'Bearer', expires_in: 30, scope: 'read:value'});
@@ -558,7 +611,7 @@ test('integration: CLI does not forward canonical segments with invalid decoded 
 
 test('integration: CLI rejects a contradictory lifetime before contacting the resource', async t => {
   const {token} = testToken('read:value', 2);
-  const resource = await peer(t, socket => socket.end(wire('{"value":"authorized"}')));
+  const resource = await peer(t, socket => { socket.end(wire('{"value":"authorized"}')); });
   const issuer = await peer(t, socket => {
     const body = JSON.stringify({access_token: token, token_type: 'Bearer', expires_in: 30, scope: 'read:value'});
     socket.end(wire(body, '200 OK', 'Cache-Control: no-store\r\nPragma: no-cache\r\n'));
@@ -572,9 +625,8 @@ test('integration: CLI rejects a contradictory lifetime before contacting the re
 
 test('integration: a later parser failure preserves the pending first response', async t => {
   const {token, jwks} = testToken();
-  const upstream = await peer(t, socket => {
-    const timer = setTimeout(() => socket.end(wire(JSON.stringify(jwks))), 100);
-    socket.once('close', () => clearTimeout(timer));
+  const upstream = await peer(t, (socket, _input, later) => {
+    later(100, () => { socket.end(wire(JSON.stringify(jwks))); });
   });
   const port = await child(t, ['resource.mts'], {ISSUER_ORIGIN: at(upstream.port)}).port('resource');
   const first = 'GET /value HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nAuthorization: Bearer ' + token + '\r\n\r\n';
@@ -609,12 +661,12 @@ test('integration: verifies framed JWKS before authorizing and contains redirect
     socket.write(reply); // Keep the TCP send side open after framed EOF.
   });
   const port = await child(t, ['resource.mts'], {ISSUER_ORIGIN: at(source.port)}).port('resource');
-  assert.equal((await request(port, '/value', {token})).status, 200);
+  assert.equal((await request(t, port, '/value', {token})).status, 200);
   reply = Buffer.from('HTTP/1.1 200 OK\r\nContent-Type: application/json;charset=utf-8\r\n' +
     'Content-Length: 00' + Buffer.byteLength(body) + '\r\n\r\n' + body);
-  assert.equal((await request(port, '/value', {token})).status, 200);
+  assert.equal((await request(t, port, '/value', {token})).status, 200);
   reply = wire(body, '302 Found', 'Location: ' + at(destination.port) + '/jwks\r\n');
-  assert.equal((await request(port, '/value', {token})).status, 502);
+  assert.equal((await request(t, port, '/value', {token})).status, 502);
   assert.equal(destination.requests(), 0);
 
   for (const bytes of [
@@ -630,42 +682,46 @@ test('integration: verifies framed JWKS before authorizing and contains redirect
     Buffer.concat([wire(body), wire(body)]),
   ]) {
     reply = bytes;
-    assert.deepEqual((await request(port, '/value', {token})).value, {error: {code: 'upstream_failure', message: 'upstream_failure'}});
+    assert.deepEqual((await request(t, port, '/value', {token})).value, {error: {code: 'upstream_failure', message: 'upstream_failure'}});
   }
   const other = testToken('read:values');
   reply = wire(JSON.stringify(other.jwks));
-  const denied = await request(port, '/value', {token: other.token});
+  const denied = await request(t, port, '/value', {token: other.token});
   assert.equal(denied.status, 403);
   assert.equal(denied.headers.get('www-authenticate'), 'Bearer error="insufficient_scope", scope="read:value"');
 });
 
 test('integration: a partial JWKS response with a leading blank fails while the peer stays open', async t => {
   const {token} = testToken();
-  const upstream = await peer(t, socket => socket.write('\r\nHTTP/1.1 200 OK\r\n'));
+  const upstream = await peer(t, socket => { socket.write('\r\nHTTP/1.1 200 OK\r\n'); });
   const port = await child(t, ['resource.mts'], {ISSUER_ORIGIN: at(upstream.port)}).port('resource');
-  const result = await request(port, '/value', {token});
+  const result = await request(t, port, '/value', {token});
   assert.equal(result.status, 502);
   assert.deepEqual(result.value, {error: {code: 'upstream_failure', message: 'upstream_failure'}});
-  await until(() => upstream.open() === 0);
+  await until(t, () => upstream.open() === 0);
 });
 
 test('integration: invalid JWKS transfer coding fails before the peer finishes its headers', async t => {
   const {token} = testToken();
-  const upstream = await peer(t, socket => socket.write(
-    'HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Type: application/json;charset=utf-8\r\n',
-  ));
+  const upstream = await peer(t, socket => {
+    socket.write('HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip\r\nContent-Type: application/json;charset=utf-8\r\n');
+  });
   const port = await child(t, ['resource.mts'], {ISSUER_ORIGIN: at(upstream.port)}).port('resource');
-  const result = await request(port, '/value', {token});
+  const result = await request(t, port, '/value', {token});
   assert.equal(result.status, 502);
   assert.deepEqual(result.value, {error: {code: 'upstream_failure', message: 'upstream_failure'}});
-  await until(() => upstream.open() === 0);
+  await until(t, () => upstream.open() === 0);
 });
 
 test('integration: impossible partial JWKS headers fail while the peer stays open', async t => {
   const {token, jwks} = testToken();
   const start = 'HTTP/1.1 200 OK\r\nContent-Type: application/json;charset=utf-8\r\nContent-Length: 2\r\n';
   let partial = start + 'Connection: close;invalid';
-  const upstream = await peer(t, socket => socket.write(partial), {expectCancellationReset: true});
+  let invalidPrefix = true;
+  const upstream = await peer(t, (socket, _input, _later, allowReset) => {
+    if (invalidPrefix) allowReset();
+    socket.write(partial);
+  });
   const port = await child(t, ['resource.mts'], {ISSUER_ORIGIN: at(upstream.port)}).port('resource');
   const codingStart = 'HTTP/1.1 200 OK\r\nContent-Type: application/json;charset=utf-8\r\nX-Padding: ';
   const codingSuffix = '\r\nTransfer-Encoding: c';
@@ -675,36 +731,37 @@ test('integration: impossible partial JWKS headers fail while the peer stays ope
   ];
   for (const [index, prefix] of invalidPrefixes.entries()) {
     partial = prefix;
-    const result = await request(port, '/value', {token});
+    const result = await request(t, port, '/value', {token});
     assert.equal(result.status, 502);
     assert.deepEqual(result.value, {error: {code: 'upstream_failure', message: 'upstream_failure'}});
     assert.equal(upstream.requests(), index + 1);
-    await until(() => upstream.open() === 0);
+    await until(t, () => upstream.open() === 0);
   }
   const body = JSON.stringify(jwks);
   const framed = start.replace('Content-Length: 2', 'Content-Length: ' + Buffer.byteLength(body)) + 'X-Padding: ';
+  invalidPrefix = false;
   partial = framed.padEnd(8188, 'x') + '\r\n\r\n' + body;
-  const result = await request(port, '/value', {token});
+  const result = await request(t, port, '/value', {token});
   assert.equal(result.status, 200);
   assert.deepEqual(result.value, {value: 'authorized'});
   assert.equal(upstream.requests(), invalidPrefixes.length + 1);
-  await until(() => upstream.open() === 0);
+  await until(t, () => upstream.open() === 0);
 });
 
 test('integration: resource denies a signed token after its clock steps behind iat', async t => {
   const {token, jwks} = testToken('read:value', 30, 100);
-  const upstream = await peer(t, socket => socket.write(wire(JSON.stringify(jwks))));
+  const upstream = await peer(t, socket => { socket.write(wire(JSON.stringify(jwks))); });
   const preload = 'data:text/javascript,' + encodeURIComponent(
     'let reads = 0; Date.now = () => reads++ === 0 ? 100000 : 99000;',
   );
   const port = await child(t, ['--import', preload, 'resource.mts'],
     {ISSUER_ORIGIN: at(upstream.port)}).port('resource');
-  const result = await request(port, '/value', {token});
+  const result = await request(t, port, '/value', {token});
   assert.equal(upstream.requests(), 1);
   assert.equal(result.status, 401);
   assert.deepEqual(result.value, {error: {code: 'invalid_token', message: 'invalid_token'}});
   assert.equal(result.headers.get('www-authenticate'), 'Bearer error="invalid_token"');
-  await until(() => upstream.open() === 0);
+  await until(t, () => upstream.open() === 0);
 });
 
 test('integration: peer header limit and chunked EOF apply while TCP stays open', async t => {
@@ -714,17 +771,17 @@ test('integration: peer header limit and chunked EOF apply while TCP stays open'
   const suffix = 'z\r\n\r\n';
   const chunked = Array.from(body, char => '1\r\n' + char + '\r\n').join('') + '0\r\n\r\n';
   let reply = '';
-  const upstream = await peer(t, socket => socket.write(reply));
+  const upstream = await peer(t, socket => { socket.write(reply); });
   const port = await child(t, ['resource.mts'], {ISSUER_ORIGIN: at(upstream.port)}).port('resource');
   for (const [bytes, status] of [[8192, 200], [8193, 502]] as const) {
     reply = head + ' '.repeat(bytes - head.length - suffix.length) + suffix + chunked;
-    assert.equal((await request(port, '/value', {token})).status, status);
+    assert.equal((await request(t, port, '/value', {token})).status, status);
   }
   // Announce a complete header but leave the invalid chunked body unfinished.
   // A peer error must win immediately rather than waiting for EOF or the deadline.
   for (const invalid of ['1;extension=x\r\n{\r\n', '2001']) {
     reply = head + suffix + invalid;
-    const result = await request(port, '/value', {token});
+    const result = await request(t, port, '/value', {token});
     assert.equal(result.status, 502);
     assert.deepEqual(result.value, {error: {code: 'upstream_failure', message: 'upstream_failure'}});
   }
@@ -733,7 +790,7 @@ test('integration: peer header limit and chunked EOF apply while TCP stays open'
 test('integration: header caps count serialized OWS and detached HEAD sends no payload', async t => {
   const {token, jwks} = testToken();
   const body = JSON.stringify(jwks);
-  const upstream = await peer(t, socket => socket.end(wire(body)));
+  const upstream = await peer(t, socket => { socket.end(wire(body)); });
   const port = await child(t, ['resource.mts'], {ISSUER_ORIGIN: at(upstream.port)}).port('resource');
   const host = 'Host: 127.0.0.1:' + port + '\r\n';
   const auth = 'Authorization: Bearer ' + token + '\r\n';
@@ -776,20 +833,25 @@ test('integration: peer EOF deadline, bounded admission, cancellation, and shutd
   const {token, jwks} = testToken();
   const body = JSON.stringify(jwks);
   const firstByte = wire(body).subarray(0, -1);
-  const upstream = await peer(t, socket => socket.write(firstByte), {expectCancellationReset: true});
+  const upstream = await peer(t, (socket, _input, _later, allowReset) => {
+    allowReset();
+    socket.write(firstByte);
+  });
   const service = child(t, ['resource.mts'], {ISSUER_ORIGIN: at(upstream.port)});
   const port = await service.port('resource');
-  assert.equal((await request(port, '/value', {token})).status, 504);
-  await until(() => upstream.open() === 0);
+  assert.equal((await request(t, port, '/value', {token})).status, 504);
+  await until(t, () => upstream.open() === 0);
   const inbound = 'GET /value HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\nAuthorization: Bearer ' + token + '\r\n\r\n';
+  const invalid = testToken('read:value', 30, undefined, 'unexpected').token;
   const heldDeadline = performance.now() + 500;
   const beforeHeldDeadline = async (predicate: () => boolean) => {
-    await until(predicate, heldDeadline - performance.now());
+    await until(t, predicate, heldDeadline - performance.now());
     assert.ok(performance.now() < heldDeadline, 'Held request deadline elapsed');
   };
   const held = Array.from({length: 8}, () => raw(t, port, inbound));
   await beforeHeldDeadline(() => upstream.requests() === 9 && upstream.open() === 8);
-  assert.equal((await request(port, '/value', {token})).status, 503);
+  assert.equal((await request(t, port, '/value', {token})).status, 503);
+  assert.equal((await request(t, port, '/value', {token: invalid})).status, 401);
   assert.equal(upstream.requests(), 9);
   const first = held[0];
   assert.ok(first);
@@ -799,13 +861,13 @@ test('integration: peer EOF deadline, bounded admission, cancellation, and shutd
   const replacement = raw(t, port, inbound);
   await beforeHeldDeadline(() => upstream.requests() === 10 && upstream.open() === 8);
   await service.stop();
-  await Promise.all([...held, replacement].map(client => client.done));
-  await until(() => upstream.open() === 0);
+  const shutdownReplies = await joinRequests([...held.slice(1), replacement].map(client => client.done));
+  assert.deepEqual(shutdownReplies, Array<string>(8).fill(''), 'Shutdown must close held callers without an HTTP response');
+  await beforeHeldDeadline(() => upstream.open() === 0);
 });
 
 test('integration: request body caps count decoded chunks and leave pipelined bytes outside the body', async t => {
-  const root = await mkdtemp(join(tmpdir(), 'lesson106-wire-'));
-  t.after(() => rm(root, {recursive: true, force: true}));
+  const root = await temporaryRoot(t, 'lesson106-wire-');
   const KEY_DIR = join(root, 'keys');
   assert.equal((await child(t, ['issuer.mts', '--init', KEY_DIR]).result()).code, 0);
   const port = await child(t, ['issuer.mts'], {KEY_DIR, DEMO_CONTROL: '1'}).port('issuer');
@@ -838,37 +900,55 @@ test('integration: request body caps count decoded chunks and leave pipelined by
   }
   const paced = raw(t, port, head + '1\r\n{\r\n');
   let writes = 0;
-  const timer = setInterval(() => {
-    writes++;
-    paced.socket.write(writes === 8 ? '1\r\n}\r\n0\r\n\r\n' : '1\r\n \r\n');
-    if (writes === 8) clearInterval(timer);
-  }, 90);
-  try {
-    assert.match(await paced.done, /^HTTP\/1\.1 408 /);
-    assert.ok(writes >= 3, 'Body made progress before its original deadline');
-  } finally {
-    clearInterval(timer);
+  async function sendChunks() {
+    while (writes < 8) {
+      await ownedWait(t, 90);
+      if (paced.socket.destroyed) break;
+      writes++;
+      paced.socket.write(writes === 8 ? '1\r\n}\r\n0\r\n\r\n' : '1\r\n \r\n');
+    }
   }
+  const [answer] = await joinRequests([paced.done, sendChunks()] as const);
+  assert.match(answer, /^HTTP\/1\.1 408 /);
+  assert.ok(writes >= 3, 'Body made progress before its original deadline');
+});
+
+test('integration: issuer accepts split chunked transfer coding with trailing HTAB', async t => {
+  const root = await temporaryRoot(t, 'lesson106-split-');
+  const KEY_DIR = join(root, 'keys');
+  assert.equal((await child(t, ['issuer.mts', '--init', KEY_DIR]).result()).code, 0);
+  const port = await child(t, ['issuer.mts'], {KEY_DIR, DEMO_CONTROL: '1'}).port('issuer');
+  const client = raw(t, port, 'POST /issue HTTP/1.1\r\nHost: 127.0.0.1:' + port +
+    '\r\nContent-Type: application/json\r\nTransfer-Encoding: chu');
+  await once(client.socket, 'connect', {signal: t.signal});
+  await ownedWait(t, 15);
+  client.socket.write('nked\t\r\n\r\n1\r\n{\r\n');
+  await ownedWait(t, 15);
+  client.socket.end('1\r\n}\r\n0\r\n\r\n');
+
+  const reply = await client.done;
+  assert.match(reply, /^HTTP\/1\.1 200 /);
+  issued(json(reply.split('\r\n\r\n')[1] ?? ''));
 });
 
 test('integration: CLI hops share one 500 ms budget through framed body EOF', async t => {
   const {token} = testToken();
   const headers = 'Cache-Control: no-store\r\nPragma: no-cache\r\n';
   const tokenBody = JSON.stringify({access_token: token, token_type: 'Bearer', expires_in: 30, scope: 'read:value'});
-  function slow(socket: import('node:net').Socket, bytes: Buffer) {
-    const timer = setTimeout(() => socket.end(bytes.subarray(-1)), 340);
-    socket.once('close', () => clearTimeout(timer));
+  function slow(socket: import('node:net').Socket, bytes: Buffer, later: Later) {
+    later(340, () => { socket.end(bytes.subarray(-1)); });
     socket.write(bytes.subarray(0, -1));
   }
-  const issuer = await peer(t, (socket, input) => {
+  const issuer = await peer(t, (socket, input, later) => {
     assert.match(input, /^POST \/issue HTTP\/1\.1\r\n/);
-    slow(socket, wire(tokenBody, '200 OK', headers));
+    slow(socket, wire(tokenBody, '200 OK', headers), later);
   });
-  const resource = await peer(t, (socket, input) => {
+  const resource = await peer(t, (socket, input, later, allowReset) => {
     assert.match(input, /^GET \/value HTTP\/1\.1\r\n/);
     assert.ok(input.includes('Authorization: Bearer ' + token + '\r\n'));
-    slow(socket, wire('{"value":"authorized"}'));
-  }, {expectCancellationReset: true});
+    allowReset();
+    slow(socket, wire('{"value":"authorized"}'), later);
+  });
   const result = await child(t, ['run.mts'], {ISSUER_ORIGIN: at(issuer.port), RESOURCE_ORIGIN: at(resource.port)}).result();
   assert.equal(issuer.requests(), 1);
   assert.equal(resource.requests(), 1);
@@ -909,4 +989,221 @@ test('integration: first response stays usable and a second message never dispat
   assert.match(reply, /\{"value":42\}/);
   await service.stop();
   assert.match((await service.result()).stdout, /DISPATCHES 1\n/);
+});
+
+test('unit: wire retains decoded bytes through chunked EOF with valid coding OWS', () => {
+  const wire = new FramedWire();
+  wire.push(Buffer.from('HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\t\r\n\r\n2\r\n{}\r\n0\r\n\r\n'));
+  wire.begin('chunked');
+  assert.equal(wire.bodyComplete, true);
+  assert.deepEqual(wire.responsePayload, Buffer.from('{}'));
+});
+
+test('unit: request observation adapts transfer-coding OWS across every header split', () => {
+  const start = 'POST /issue HTTP/1.1\r\nX-Opaque: \xff\t\r\n';
+  const end = '\r\n\r\n3\r\n{\t}\r\n0\r\n\r\nGET / HTTP/1.1\r\nTransfer-Encoding: chunked\t\r\n\r\n';
+  const original = Buffer.from(start + 'tRaNsFeR-EnCoDiNg:\tchunked\t' + end, 'latin1');
+  const expected = Buffer.from(start + 'tRaNsFeR-EnCoDiNg: chunked ' + end, 'latin1');
+
+  for (let split = 0; split <= original.length; split++) {
+    const wire = new FramedWire('request');
+    const bytes = Buffer.from(original);
+    wire.push(bytes.subarray(0, split));
+    wire.push(bytes.subarray(split));
+    assert.ok(wire.headValid);
+    assert.deepEqual(bytes, expected, 'split at byte ' + split);
+  }
+});
+
+test('unit: fixture cleanup aborts and joins a pending wait while the caller stays active', async () => {
+  const scope = cleanupStack();
+  const caller = new AbortController();
+  let settled = false;
+  scope.add(() => assert.equal(settled, true, 'Cleanup advanced before the timer settled'));
+  const timer = waitInScope(scope, caller.signal, 100);
+  const rejected = assert.rejects(timer.catch(error => {
+    settled = true;
+    throw error;
+  }), {name: 'AbortError'});
+  await Promise.all([scope.close(), rejected]);
+  assert.equal(caller.signal.aborted, false);
+});
+
+test('unit: cleanup joins every resource after failure in reverse acquisition order', async () => {
+  const scope = cleanupStack();
+  const order: string[] = [];
+  const cause = new Error('original fixture failure');
+  scope.add(() => {order.push('directory');});
+  scope.add(async () => {order.push('peer'); throw cause;});
+  scope.add(() => {order.push('child');});
+  await assert.rejects(scope.close(), error => error === cause);
+  assert.deepEqual(order, ['child', 'peer', 'directory']);
+});
+
+test('integration: valid chunk coding OWS completes before TCP FIN', async t => {
+  const upstream = await peer(t, socket => {
+    socket.write('HTTP/1.1 200 OK\r\nContent-Type: application/json;charset=utf-8\r\nTransfer-Encoding: chunked\t\r\nConnection: close\r\n\r\n2\r\n{}\r\n0\r\n\r\n');
+  });
+  const target = new URL(at(upstream.port) + '/value');
+  const events = channel('http.client.request.start');
+  let requestClosed = false;
+  let socketClosed = false;
+  function observe(event: unknown) {
+    if (!event || typeof event !== 'object' || !('request' in event) ||
+        !(event.request instanceof ClientRequest)) return;
+    const req = event.request;
+    if (req.path !== target.pathname || req.getHeader('host') !== target.host) return;
+    req.once('close', () => { requestClosed = true; });
+    const watchSocket = (socket: import('node:net').Socket) => {
+      socket.once('close', () => { socketClosed = true; });
+    };
+    if (req.socket) watchSocket(req.socket);
+    else req.once('socket', watchSocket);
+  }
+  cleanup(t, () => { events.unsubscribe(observe); });
+  events.subscribe(observe);
+  const controller = new AbortController();
+  let pending: ReturnType<typeof profileOutbound> | undefined;
+  cleanup(t, async () => {
+    controller.abort();
+    await pending?.then(() => {}, () => {});
+  });
+  pending = profileOutbound(target, {
+    method: 'GET', end: profileDeadline(), signal: AbortSignal.any([t.signal, controller.signal]), statuses: [200],
+  });
+  const result = await pending;
+  assert.equal(requestClosed, true, 'Outbound settled before the local ClientRequest close event');
+  assert.equal(socketClosed, true, 'Outbound settled before the local socket close event');
+  assert.equal(result.status, 200);
+  assert.equal(result.text, '{}');
+  await until(t, () => upstream.open() === 0);
+});
+
+test('unit: peer origin rejects a configured port zero', () => {
+  for (const url of ['http://127.0.0.1:0', 'https://127.0.0.1:0']) assert.throws(() => checkedPeerOrigin(url));
+});
+
+
+test('integration: bodyless routes cap decoded chunked payload before rejecting it', async t => {
+  const server = child(t, ['--input-type=module', '--eval', `
+    import {launch, response} from './transport.mts';
+    launch('probe', {'/value': {method: 'GET', handle: ({res}) => response(res, 200, {unexpected: true})}});
+  `]);
+  const port = await server.port('probe');
+  const head = 'GET /value HTTP/1.1\r\nHost: 127.0.0.1:' + port + '\r\n';
+  assert.match(await raw(t, port, head + 'Content-Length: 8193\r\n\r\n').done, /^HTTP\/1\.1 413 /);
+  for (const [size, status] of [[0, 200], [8192, 400], [8193, 413]] as const) {
+    const body = '1\r\nx\r\n'.repeat(size) + '0\r\n\r\n';
+    const reply = await raw(t, port, head + 'Transfer-Encoding: chunked\r\n\r\n' + body).done;
+    assert.match(reply, new RegExp('^HTTP/1\\.1 ' + status + ' '), 'Decoded payload bytes: ' + size);
+  }
+});
+
+
+test('integration: resource starts its JWKS budget after receiving an empty chunked body', {timeout: 15000}, async t => {
+  const {token, jwks} = testToken();
+  const upstream = await peer(t, (socket, _input, later) => {
+    later(175, () => { socket.end(wire(JSON.stringify(jwks))); });
+  });
+  const preload = `
+    import {IncomingMessage} from 'node:http';
+    const original = IncomingMessage.prototype.on;
+    IncomingMessage.prototype.on = function(event, listener) {
+      const result = Reflect.apply(original, this, [event, listener]);
+      if (event === 'data' && this.url === '/value' && listener.name === 'data') console.log('BODY_PENDING');
+      return result;
+    };
+  `;
+  const service = child(t, ['--import', 'data:text/javascript,' + encodeURIComponent(preload), 'resource.mts'],
+    {ISSUER_ORIGIN: at(upstream.port)});
+  const port = await service.port('resource');
+  const sent = raw(t, port, 'GET /value HTTP/1.1\r\nHost: 127.0.0.1:' + port +
+    '\r\nAuthorization: Bearer ' + token + '\r\nTransfer-Encoding: chunked\r\n\r\n');
+  await service.waitForOutput('BODY_PENDING');
+  await ownedWait(t, 375);
+  sent.socket.write('0\r\n\r\n');
+  assert.match(await sent.done, /^HTTP\/1\.1 200 /);
+  assert.equal(upstream.requests(), 1);
+});
+
+
+test('unit: resource preserves a peer failure classified before teardown crosses cutoff', () => {
+  assert.deepEqual(upstreamError(new Fault(502), -1), {status: 502, code: 'upstream_failure'});
+  assert.deepEqual(upstreamError(new Fault(504), Infinity), {status: 504, code: 'timeout'});
+  assert.deepEqual(upstreamError(new Error('local validation'), -1), {status: 504, code: 'timeout'});
+});
+
+
+for (const terminate of [false, true]) {
+  test('integration: CLI ' + (terminate ? 'handles SIGTERM during final socket close' :
+    'publishes timely final framed EOF after local close crosses cutoff'), {timeout: 15000}, async t => {
+    const {token} = testToken();
+    const issuer = await peer(t, socket => {
+      socket.end(wire(JSON.stringify({access_token: token, token_type: 'Bearer', expires_in: 30, scope: 'read:value'}),
+        '200 OK', 'Cache-Control: no-store\r\nPragma: no-cache\r\n'));
+    });
+    const resource = await peer(t, socket => { socket.write(wire('{"value":"authorized"}')); });
+    const cli = child(t, ['--import', './test/hold-final-close.mts', 'run.mts'], {
+      ISSUER_ORIGIN: at(issuer.port), RESOURCE_ORIGIN: at(resource.port),
+      HOLD_FINAL_CLOSE_FOR_SIGTERM: terminate ? '1' : '0',
+    });
+    if (terminate) {
+      await until(t, () => cli.stderr().includes('final_socket_close_held\n'));
+      assert.ok(cli.signal(), 'Expected SIGTERM to reach the CLI holding the socket close');
+      await until(t, () => cli.stderr().includes('first_sigterm_received\n'));
+      assert.ok(cli.signal(), 'Expected a second SIGTERM while final socket close is pending');
+      assert.deepEqual(await cli.result(), {
+        code: 1, stdout: '', stderr: 'final_socket_close_held\nfirst_sigterm_received\nfinal_socket_closed\nauthorization_failed\n',
+      });
+    } else {
+      assert.deepEqual(await cli.result(), {code: 0, stdout: '{"value":"authorized"}\n', stderr: 'final_socket_closed\n'});
+    }
+    assert.equal(resource.requests(), 1);
+  });
+}
+
+
+test('integration: CLI starts its shared RPC budget after synchronous configuration work', {timeout: 15000}, async t => {
+  const {token} = testToken();
+  const issuer = await peer(t, (socket, _input, later) => {
+    later(150, () => { socket.end(wire(JSON.stringify({access_token: token, token_type: 'Bearer', expires_in: 30, scope: 'read:value'}),
+      '200 OK', 'Cache-Control: no-store\r\nPragma: no-cache\r\n')); });
+  });
+  const resource = await peer(t, (socket, _input, later) => {
+    later(150, () => { socket.end(wire('{"value":"authorized"}')); });
+  });
+  const preload = `const env = process.env; let paused = false;
+    process.env = new Proxy(env, {get(target, key) {
+      if (key === 'ISSUER_ORIGIN' && !paused) {
+        paused = true; Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 300);
+      }
+      return Reflect.get(target, key);
+    }});`;
+  const cli = child(t, ['--import', 'data:text/javascript,' + encodeURIComponent(preload), 'run.mts'],
+    {ISSUER_ORIGIN: at(issuer.port), RESOURCE_ORIGIN: at(resource.port)});
+  assert.deepEqual(await cli.result(), {code: 0, stdout: '{"value":"authorized"}\n', stderr: ''});
+  assert.equal(issuer.requests(), 1);
+  assert.equal(resource.requests(), 1);
+});
+
+
+for (const valid of [true, false]) {
+  test('integration: resource classifies timely JWKS before delayed local close ' + (valid ? 'valid' : 'malformed'), {timeout: 15000}, async t => {
+    const {token, jwks} = testToken();
+    const upstream = await peer(t, socket => {
+      socket.write(wire(valid ? JSON.stringify(jwks) : '{malformed'));
+    });
+    const service = child(t, ['--import', './test/hold-jwks-close.mts', 'resource.mts'], {ISSUER_ORIGIN: at(upstream.port)});
+    const port = await service.port('resource');
+    const result = await request(t, port, '/value', {token});
+    assert.equal(result.status, valid ? 200 : 502);
+    assert.equal(upstream.requests(), 1);
+  });
+}
+
+test('unit: CLI peer contract errors retain upstream 502', () => {
+  const headers = new Map([['cache-control', 'no-store'], ['pragma', 'no-cache']]);
+  for (const text of ['{', '{}', '{"scope":"a","sc\\u006fpe":"b"}']) {
+    assert.throws(() => cli.readIssuedToken(text, headers, 100), error => error instanceof Fault && error.status === 502);
+  }
 });
