@@ -25,6 +25,7 @@ ATTRIBUTION = "Co-authored-by: OpenAI Codex <codex@openai.com>"
 
 
 MAX_OUTPUT = 2_000_000
+CI_WAIT_SECONDS = 1200
 
 
 def command(args, cwd=None, timeout=120, env=None, log=None):
@@ -226,7 +227,7 @@ def container_args(root, name, token):
             '--volume', f'{root.resolve()}:/workspace:ro', IMAGE, 'npm', 'run', 'check']
 
 
-def run_isolated_tests(root, timeout=360):
+def run_isolated_tests(root, timeout=600):
     try:
         command(['docker', 'image', 'inspect', '--format', '{{.Id}}', IMAGE], root)
     except RuntimeError as error:
@@ -392,7 +393,7 @@ The findings array contains blocking issues only; approval requires an empty arr
                    "--head", branch, "--title", title, "--body-file", str(body)], root)
     state.update(phase="waiting-for-ci", pr=url)
     write_state(state_path, state)
-    deadline = time.monotonic() + 600
+    deadline = time.monotonic() + CI_WAIT_SECONDS
     while time.monotonic() < deadline:
         runs = json.loads(command([
             "gh", "run", "list", "--repo", REPOSITORY, "--branch", branch,
