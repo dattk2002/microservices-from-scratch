@@ -50,6 +50,7 @@ function onDeadline(end: number, expire: () => void): () => void {
   return () => clearTimeout(timer);
 }
 const headerEnd = Buffer.from('\r\n\r\n');
+const transferEncodingField = Buffer.from('transfer-encoding:');
 type Frame = number | 'chunked';
 
 type ChunkState = 'size' | 'size-lf' | 'data' | 'data-cr' | 'data-lf' | 'last-cr' | 'last-lf' | 'done' | 'invalid';
@@ -63,6 +64,8 @@ class WireBody {
   #hasDigit = false;
   #total = 0;
   #over = false;
+  #payload: Buffer;
+  #written = 0;
 
   readonly frame: Frame;
 
@@ -71,6 +74,7 @@ class WireBody {
   constructor(frame: Frame, mode: 'request' | 'response') {
     this.frame = frame;
     this.#mode = mode;
+    this.#payload = Buffer.alloc(frame === 'chunked' ? LIMIT : Math.min(frame, LIMIT));
     if (typeof frame === 'number') {
       this.#remaining = this.#total = frame;
       this.#state = frame === 0 ? 'done' : 'data';
@@ -81,6 +85,9 @@ class WireBody {
   get oversized(): boolean { return this.#over; }
   get done(): boolean { return this.#state === 'done'; }
   complete(count: number): boolean { return this.done && count === this.#total; }
+  get payload(): Buffer | undefined {
+    if (this.done && this.#total <= LIMIT) return this.#payload.subarray(0, this.#written);
+  }
 
   push(bytes: Buffer): void {
     let index = 0;
@@ -88,6 +95,7 @@ class WireBody {
       if (this.#state === 'done' && this.#mode === 'request') return;
       if (this.#state === 'data') {
         const count = Math.min(this.#remaining, bytes.length - index);
+        this.#written += bytes.copy(this.#payload, this.#written, index, index + count);
         index += count;
         this.#remaining -= count;
         if (this.#remaining === 0) this.#state = this.frame === 'chunked' ? 'data-cr' : 'done';
@@ -186,6 +194,10 @@ class ResponseFraming {
     return minimum;
   }
 
+  frame(): Frame | undefined {
+    return framing(this.#values);
+  }
+
   #hasFrame(): boolean {
     return this.#values.has('content-length') || this.#values.has('transfer-encoding');
   }
@@ -239,16 +251,24 @@ class ResponseFraming {
 export class Wire {
   #headSize = 0;
   #matched = 0;
+  #transferFieldOffset = -1;
   #headInvalid = false;
   #missingFieldBytes = 0;
   #responseFraming?: ResponseFraming;
   #pending: Buffer | undefined;
+  #headEOFAt?: number;
+  #bodyEOFAt?: number;
+  #faultAt?: number;
   #body?: WireBody;
   onInvalidBody: ((status: number) => void) | undefined;
+  onBodyEOF: ((at: number) => void) | undefined;
   #mode: 'request' | 'response';
 
-  constructor(mode: 'request' | 'response' = 'response') {
+  #now: () => number;
+
+  constructor(mode: 'request' | 'response' = 'response', now = () => performance.now()) {
     this.#mode = mode;
+    this.#now = now;
     if (mode === 'response') this.#responseFraming = new ResponseFraming();
   }
 
@@ -259,12 +279,26 @@ export class Wire {
     return this.#headSize + missingTerminatorBytes + this.#missingFieldBytes > LIMIT || this.bodyOversized;
   }
   get bodyComplete(): boolean { return this.headValid && (this.#body?.done ?? false); }
+  get headEOFAt(): number | undefined { return this.#headEOFAt; }
+  get bodyEOFAt(): number | undefined { return this.#bodyEOFAt; }
+  get faultAt(): number | undefined { return this.#faultAt; }
+  get payload(): Buffer | undefined { return this.headValid ? this.#body?.payload : undefined; }
+  get responsePayload(): Buffer | undefined { return this.payload; }
   get bodyInvalid(): boolean { return this.#body?.invalid ?? false; }
   get bodyOversized(): boolean { return this.#body?.oversized ?? false; }
 
-  push(bytes: Buffer): void {
+  push(bytes: Buffer): number {
+    const observedAt = this.#now();
+    try { this.#push(bytes, observedAt); }
+    finally { this.#observeFault(observedAt); }
+    return observedAt;
+  }
+
+  #push(bytes: Buffer, observedAt: number): void {
     if (this.#body) {
       this.#body.push(bytes);
+      this.#observeEOF(observedAt);
+      this.#observeFault(observedAt);
       if (this.#body.invalid) this.onInvalidBody?.(this.#body.oversized ? 413 : 400);
       return;
     }
@@ -279,11 +313,29 @@ export class Wire {
         this.#headInvalid = true;
         return;
       }
+      const lineEnd = byte === 10 && this.#matched === 1;
       this.#matched = byte === headerEnd[this.#matched] ? this.#matched + 1 : byte === 13 ? 1 : 0;
       if (this.headValid) {
         // Node emits the parsed request/response in this same data event.
         this.#pending = bytes.subarray(i + 1);
+        this.#headEOFAt = observedAt;
+        // Only the response observer has independently validated framing.
+        // Start it before the native response event and compare frames there.
+        const frame = this.#responseFraming?.frame();
+        if (frame !== undefined) this.begin(frame);
         return;
+      }
+      if (this.#mode === 'request') {
+        // Node 24 can parse the field but reject trailing HTAB as chunk framing.
+        // Count the original byte above, then present equivalent OWS to Node.
+        if (lineEnd) this.#transferFieldOffset = 0;
+        else if (this.#transferFieldOffset === transferEncodingField.length) {
+          if (byte === 9) bytes[i] = 32;
+        } else if (this.#transferFieldOffset >= 0) {
+          const lower = byte >= 65 && byte <= 90 ? byte + 32 : byte;
+          this.#transferFieldOffset = lower === transferEncodingField[this.#transferFieldOffset]
+            ? this.#transferFieldOffset + 1 : -1;
+        }
       }
     }
     const missingFieldBytes = this.#responseFraming?.completionBytes() ?? 0;
@@ -292,9 +344,28 @@ export class Wire {
   }
 
   begin(frame: Frame): void {
+    if (this.#body) {
+      if (this.#body.frame !== frame) throw new Fault(502);
+      return;
+    }
     this.#body = new WireBody(frame, this.#mode);
     if (this.#pending) this.#body.push(this.#pending);
+    // The framing is known now, but the buffered bytes arrived in push().
+    if (this.#headEOFAt !== undefined) {
+      this.#observeFault(this.#headEOFAt);
+      this.#observeEOF(this.#headEOFAt);
+    }
     this.#pending = undefined;
+  }
+
+  #observeFault(at: number): void {
+    if (this.headInvalid || this.oversized || this.bodyInvalid) this.#faultAt ??= at;
+  }
+
+  #observeEOF(at: number): void {
+    if (!this.#body?.done || this.#bodyEOFAt !== undefined) return;
+    this.#bodyEOFAt = at;
+    this.onBodyEOF?.(at);
   }
 
   complete(count: number): boolean {
@@ -364,34 +435,46 @@ export function framing(values: Map<string, string>): number | 'chunked' | undef
   return length;
 }
 
-function read(message: http.IncomingMessage, signal: AbortSignal, end: number, timeoutStatus: number, wire: Wire): Promise<Buffer> {
+export function readRequestBody(message: http.IncomingMessage, signal: AbortSignal, end: number, timeoutStatus: number, wire: Wire): Promise<Buffer> {
   return new Promise((resolve, reject) => {
     let size = 0;
     const parts: Buffer[] = [];
-    const expired = () => performance.now() >= end;
-    const cancelTimer = onDeadline(end, () => finish(new Fault(timeoutStatus)));
-    function finish(error?: Error) {
+    const cancelTimer = onDeadline(end, () => {
+      if ((wire.bodyEOFAt ?? Infinity) >= end) finish(new Fault(timeoutStatus));
+    });
+    function eof(at: number) {
+      if (at >= end) finish(new Fault(timeoutStatus));
+      else cancelTimer();
+    }
+    function finish(result: Fault | Buffer) {
       cancelTimer();
       wire.onInvalidBody = undefined;
+      wire.onBodyEOF = undefined;
       signal.removeEventListener('abort', abort);
-      message.off('data', data).off('end', done).off('close', close);
-      if (expired()) reject(new Fault(timeoutStatus));
-      else if (error) reject(error);
-      else resolve(Buffer.concat(parts, size));
+      message.off('data', data).off('end', done).off('close', close).off('error', close);
+      if ((wire.faultAt ?? wire.bodyEOFAt ?? performance.now()) >= end) reject(new Fault(timeoutStatus));
+      else if (result instanceof Fault) reject(result);
+      else resolve(result);
     }
     function data(bytes: Buffer) {
       size += bytes.length;
       if (size > LIMIT) finish(new Fault(413));
       else parts.push(bytes);
     }
-    function done() { finish(message.complete ? undefined : new Fault(400)); }
+    function done() {
+      const bytes = Buffer.concat(parts, size);
+      if (message.complete && wire.payload?.equals(bytes)) finish(bytes);
+      else finish(new Fault(400));
+    }
     function close() { finish(new Fault(400)); }
     function abort() { finish(new Fault(400)); }
-    message.once('end', done).once('close', close).on('data', data);
+    message.once('end', done).once('close', close).once('error', close).on('data', data);
     signal.addEventListener('abort', abort, {once: true});
     wire.onInvalidBody = status => finish(new Fault(status));
+    wire.onBodyEOF = eof;
     if (signal.aborted) abort();
     else if (wire.bodyInvalid) wire.onInvalidBody(wire.bodyOversized ? 413 : 400);
+    else if (wire.bodyEOFAt !== undefined) eof(wire.bodyEOFAt);
   });
 }
 
@@ -437,6 +520,23 @@ export function requestTarget(target: string, localPort: number | undefined) {
   return {path, query: split < 0 ? undefined : raw.slice(split + 1), valid};
 }
 
+export function installShutdown(
+  signals: {on(signal: 'SIGINT' | 'SIGTERM', listener: () => void): void},
+  cleanup: () => void,
+) {
+  let stopping = false;
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    cleanup();
+  };
+  // These listeners do not keep the process alive. Keep them through outbound
+  // teardown, which may outlast the HTTP server's close event.
+  signals.on('SIGINT', stop);
+  signals.on('SIGTERM', stop);
+  return stop;
+}
+
 export function launch(role: string, routes: Record<string, Route>, peer?: URL): http.Server {
   const rawPort = process.env.PORT ?? '0';
   if (!/^\d+$/.test(rawPort) || Number(rawPort) > 65535) throw new Error('Invalid PORT');
@@ -446,7 +546,6 @@ export function launch(role: string, routes: Record<string, Route>, peer?: URL):
   interface ConnectionState {
     wire: Wire;
     first?: {request: http.IncomingMessage; response: http.ServerResponse};
-    receiveBy: number;
   }
   const sockets = new Map<Duplex, ConnectionState>();
   const shutdown = new AbortController();
@@ -460,7 +559,7 @@ export function launch(role: string, routes: Record<string, Route>, peer?: URL):
   // Install after Node's connection handler so its public data hook feeds the raw observer.
   server.on('connection', socket => {
     if (!installFirstRequestGate(socket)) { socket.destroy(); return; }
-    const state: ConnectionState = {wire: new Wire('request'), receiveBy: Infinity};
+    const state: ConnectionState = {wire: new Wire('request')};
     sockets.set(socket, state);
     const timer = setTimeout(() => { if (!state.first) socket.destroy(); }, 500);
     socket.once('close', () => { clearTimeout(timer); sockets.delete(socket); });
@@ -479,19 +578,19 @@ export function launch(role: string, routes: Record<string, Route>, peer?: URL):
     })[status] ?? 'internal_error', extra);
   }
   async function incoming(req: http.IncomingMessage, res: http.ServerResponse, forced = false) {
-    const end = deadline();
+    const state = sockets.get(req.socket);
+    const end = deadline(Infinity, state?.wire.headEOFAt);
     req.on('error', () => {});
     const {path, query, valid} = requestTarget(req.url ?? '', req.socket.localPort);
     const route = Object.hasOwn(routes, path) ? routes[path] : undefined;
-    const state = sockets.get(req.socket);
     if (state?.first) return;
     if (state) {
       state.first = {request: req, response: res};
-      state.receiveBy = end;
     }
-    if (req.httpVersion !== '1.1' || !valid) return reject(res, path, 400);
+    if (!valid) return reject(res, path, 400);
     if (!route) return reject(res, path, 404);
     if (req.method !== route.method) return reject(res, path, 405, route.method);
+    if (req.httpVersion !== '1.1') return reject(res, path, 400);
     const caller = new AbortController();
     res.once('close', () => caller.abort());
     const signal = AbortSignal.any([shutdown.signal, caller.signal]);
@@ -501,18 +600,18 @@ export function launch(role: string, routes: Record<string, Route>, peer?: URL):
       const frame = framing(values);
       if (!localAuthority(values.get('host'), req.socket.localPort)) throw new Fault(400);
       if (typeof frame === 'number' && !boundedLength(frame)) throw new Fault(413);
-      let body = '';
       if (route.json) {
         if (values.has('authorization') || frame === undefined) throw new Fault(400);
         if (!media(values.get('content-type'), 'application/json')) throw new Fault(415);
-        state.wire.begin(frame);
-        const bytes = await read(req, signal, state.receiveBy, 408, state.wire);
-        if (performance.now() >= state.receiveBy) throw new Fault(408);
-        if (!state.wire.complete(bytes.length)) throw new Fault(400);
+      }
+      state.wire.begin(frame ?? 0);
+      const bytes = await readRequestBody(req, signal, end, 408, state.wire);
+      if (!state.wire.complete(bytes.length)) throw new Fault(400);
+      let body = '';
+      if (route.json) {
         try { body = utf8(bytes); } catch { throw new Fault(400); }
-      } else {
-        state.wire.begin(0);
-        if ((frame !== undefined && frame !== 0) || !state.wire.complete(0)) throw new Fault(400);
+      } else if (bytes.length !== 0) {
+        throw new Fault(400);
       }
       if (!signal.aborted) await route.handle({body, headers: values, res, signal, end});
     } catch (error) {
@@ -556,15 +655,11 @@ export function launch(role: string, routes: Record<string, Route>, peer?: URL):
     void incoming(req, res, true);
   }
   server.on('connect', detached).on('upgrade', detached);
-  const stop = () => {
+  const stop = installShutdown(process, () => {
     shutdown.abort();
-    process.off('SIGINT', stop);
-    process.off('SIGTERM', stop);
     server.close();
     for (const socket of sockets.keys()) socket.destroy();
-  };
-  process.once('SIGINT', stop);
-  process.once('SIGTERM', stop);
+  });
   server.once('error', () => {
     stop();
     console.error(role + '_startup_failed');
@@ -595,6 +690,7 @@ export function outbound(url: URL, options: {
   end: number;
   signal: AbortSignal;
   statuses: readonly number[];
+  inspect?: (peer: PeerResponse) => void;
 }): Promise<PeerResponse> {
   return new Promise((resolve, reject) => {
     const {signal} = options;
@@ -603,54 +699,130 @@ export function outbound(url: URL, options: {
     if (signal.aborted) return reject(new Fault(502));
     const protocol = url.protocol === 'https:' ? https : http;
     const request = protocol.request(url, {method: options.method, headers: {...options.headers, Connection: 'close'}, agent: false, maxHeaderSize: LIMIT});
+    // Node24 adapter: agent:false owns a temporary agent before the deferred
+    // ClientRequest socket event. Validate the handle; never share or reuse it.
+    const candidate: unknown = Reflect.get(request, 'agent');
+    const agent = candidate instanceof http.Agent ? candidate : undefined;
+    const requestClosed = new Promise<void>(done => request.once('close', done));
+    const socketClosures = new Map<Socket, Promise<void>>();
+    function ownSocket(socket: Socket) {
+      if (!socketClosures.has(socket)) socketClosures.set(socket,
+        socket.closed ? Promise.resolve() : new Promise<void>(done => socket.once('close', done)));
+    }
+    function ownAgentSockets() {
+      if (!agent) return;
+      for (const group of Object.values(agent.sockets)) for (const socket of group ?? []) ownSocket(socket);
+      for (const group of Object.values(agent.freeSockets)) for (const socket of group ?? []) ownSocket(socket);
+    }
+    ownAgentSockets();
     const wire = new Wire();
-    const readAbort = new AbortController();
+    let receiveBody: (() => void) | undefined;
     let settled = false;
-    const cancelTimer = onDeadline(end, finish);
-    function finish(result?: PeerResponse) {
+    let observedSocket: Socket | undefined;
+    let lastBatch: {packet: WeakRef<Buffer>; at: number} | undefined;
+    const cancelTimer = onDeadline(end, () => {
+      if ((wire.bodyEOFAt ?? Infinity) >= end) finish();
+    });
+    wire.onBodyEOF = at => { if (at < end) cancelTimer(); };
+    function finish(result?: PeerResponse, observedAt = performance.now()) {
       if (settled) return;
       settled = true;
       cancelTimer();
       signal.removeEventListener('abort', abort);
-      readAbort.abort();
+      wire.onBodyEOF = undefined;
+      observedSocket?.off('data', observeData);
+      let fault = observedAt >= end ? new Fault(504) : undefined;
+      if (result && !fault && options.inspect) {
+        try { options.inspect(result); }
+        catch (error) { fault = error instanceof Fault ? error : new Fault(502); }
+      }
+      ownAgentSockets();
       request.destroy();
-      if (performance.now() >= end) reject(new Fault(504));
-      else if (result) resolve(result);
-      else reject(new Fault(502));
+      agent?.destroy();
+      // Classify at the protocol boundary, then join both local handles.
+      void requestClosed.then(async () => {
+        await Promise.all(socketClosures.values());
+        if (result && !fault) resolve(result);
+        else reject(fault ?? new Fault(502));
+      });
     }
     function abort() { finish(); }
+    function requestError(error: Error) {
+      // Node 24 attaches the same data buffer when parser.execute fails.
+      // Socket errors and parser errors without a matching packet use event time.
+      if (lastBatch && 'code' in error && typeof error.code === 'string' &&
+          error.code.startsWith('HPE_') && 'rawPacket' in error && Buffer.isBuffer(error.rawPacket) &&
+          error.rawPacket === lastBatch.packet.deref()) {
+        finish(undefined, lastBatch.at);
+      } else abort();
+    }
     signal.addEventListener('abort', abort, {once: true});
     request.maxHeadersCount = 0;
-    request.once('error', abort).once('information', abort);
+    request.once('error', requestError).once('information', rejectHead);
     request.once('close', abort);
-    request.once('upgrade', (_response, socket) => { socket.destroy(); finish(); });
+    request.once('upgrade', (_response, socket) => { socket.destroy(); rejectHead(); });
     request.once('socket', socket => {
-      socket.prependListener('data', (data: Buffer) => {
-        if (settled) return;
-        wire.push(data);
-        if (wire.headInvalid || wire.oversized) finish();
-      });
+      ownSocket(socket);
+      if (!settled) {
+        observedSocket = socket;
+        socket.prependListener('data', observeData);
+      }
     });
-    async function accept(message: http.IncomingMessage) {
+    function observeData(data: Buffer) {
+      const at = wire.push(data);
+      lastBatch = {packet: new WeakRef(data), at};
+      if (wire.headInvalid || wire.oversized || wire.bodyInvalid) finish(undefined, wire.faultAt);
+      else receiveBody?.();
+    }
+    function rejectHead() {
+      finish(undefined, wire.faultAt ?? wire.headEOFAt);
+    }
+    function accept(message: http.IncomingMessage) {
+      const status = message.statusCode ?? 0;
+      let values: Map<string, string>;
       try {
-        const status = message.statusCode ?? 0;
-        const values = headers(message);
+        values = headers(message);
         const frame = framing(values);
-        if (!options.statuses.includes(status) || message.httpVersion !== '1.1' ||
-            !wire.headValid || !media(values.get('content-type'), 'application/json', true) ||
-            frame === undefined || (typeof frame === 'number' && !boundedLength(frame))) throw new Fault(502);
+        if (!wire.headValid || frame === undefined ||
+            (typeof frame === 'number' && !boundedLength(frame)) ||
+            !options.statuses.includes(status) || message.httpVersion !== '1.1' ||
+            !media(values.get('content-type'), 'application/json', true)) throw new Fault(502);
         wire.begin(frame);
-        const bytes = await read(message, readAbort.signal, end, 504, wire);
-        if (!wire.complete(bytes.length)) throw new Fault(502);
-        finish({status, headers: values, text: utf8(bytes)});
+      } catch {
+        rejectHead();
+        return;
+      }
+      if (wire.bodyInvalid) {
+        finish(undefined, wire.faultAt);
+        return;
+      }
+      receiveBody = () => {
+        const bytes = wire.responsePayload;
+        if (!bytes) return;
+        const at = wire.faultAt ?? wire.bodyEOFAt;
+        // A separate chunk can already be queued when this data event completes the frame.
+        if (observedSocket && observedSocket.readableLength > 0) {
+          finish(undefined, at);
+          return;
+        }
+        try {
+          finish({status, headers: values, text: utf8(bytes)}, at);
+        } catch {
+          finish(undefined, at);
+        }
+      };
+      try {
+        message.resume(); // Drain native decoding, which can disagree on the chunk boundary.
+        receiveBody();
       } catch {
         finish();
       }
     }
     request.once('response', message => {
       message.on('error', abort);
-      void accept(message);
+      if (!settled) accept(message);
     });
-    request.end(options.body);
+    if (!agent || signal.aborted) abort();
+    try { request.end(options.body); } catch { finish(); }
   });
 }

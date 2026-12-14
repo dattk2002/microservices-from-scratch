@@ -54,7 +54,7 @@ export function parseAccess(token: string, nowSec: number): ParsedAccess | undef
   try {
     const header = json(utf8(headerBytes));
     if (!exact(header, ['alg', 'typ', 'kid']) || header.alg !== 'ES256' ||
-        header.typ !== 'at+jwt' || typeof header.kid !== 'string') return;
+        header.typ !== 'at+jwt' || (header.kid !== 'old' && header.kid !== 'new')) return;
     const claims = json(utf8(claimBytes));
     if (!exact(claims, ['iss', 'aud', 'sub', 'scope', 'iat', 'exp', 'jti'])) return;
     const {iss, aud, sub, scope, iat, exp, jti} = claims;

@@ -1,6 +1,11 @@
-import { SCOPE, exact, json, nowSeconds, origin } from './contract.mts';
+import { SCOPE, exact, json as parseJson, nowSeconds, origin } from './contract.mts';
 import { parseAccess } from './jose.mts';
-import { deadline, outbound } from './transport.mts';
+import { deadline, Fault, outbound } from './transport.mts';
+
+function json(text: string): unknown {
+  try { return parseJson(text); }
+  catch { throw new Fault(502); }
+}
 
 export function readIssuedToken(text: string, headers: ReadonlyMap<string, string>, now: number): string {
   const token = json(text);
@@ -8,11 +13,11 @@ export function readIssuedToken(text: string, headers: ReadonlyMap<string, strin
       typeof token.access_token !== 'string' || token.token_type !== 'Bearer' || token.scope !== SCOPE ||
       typeof token.expires_in !== 'number' || !Number.isSafeInteger(token.expires_in) ||
       token.expires_in < 2 || token.expires_in > 30 ||
-      headers.get('cache-control') !== 'no-store' || headers.get('pragma') !== 'no-cache') throw new Error('Invalid token response');
+      headers.get('cache-control') !== 'no-store' || headers.get('pragma') !== 'no-cache') throw new Fault(502);
   const parsed = parseAccess(token.access_token, now);
   if (!parsed || (parsed.kid !== 'old' && parsed.kid !== 'new') ||
       parsed.claims.scope !== SCOPE || token.expires_in !== parsed.claims.exp - parsed.claims.iat) {
-    throw new Error('Invalid access token');
+    throw new Fault(502);
   }
   return token.access_token;
 }
@@ -33,13 +38,21 @@ async function run(signal: AbortSignal): Promise<void> {
     method: 'GET', headers: {Authorization: 'Bearer ' + token}, end, signal, statuses: [200],
   });
   const value = json(result.text);
-  if (!exact(value, ['value']) || value.value !== 'authorized' || performance.now() >= end) throw new Error('Access denied');
+  if (!exact(value, ['value']) || value.value !== 'authorized') throw new Fault(502);
+  signal.throwIfAborted();
   console.log(JSON.stringify(value));
 }
 
 if (import.meta.main) {
-  try { await run(AbortSignal.timeout(500)); } catch {
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+  try { await run(controller.signal); } catch {
     console.error('authorization_failed');
     process.exitCode = 1;
+  } finally {
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
   }
 }

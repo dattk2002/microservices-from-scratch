@@ -4,7 +4,7 @@ export const LIMIT = 8192;
 
 export function origin(raw: string | undefined): string {
   const url = new URL(raw ?? '');
-  if (!['http:', 'https:'].includes(url.protocol) ||
+  if (url.port === '0' || !['http:', 'https:'].includes(url.protocol) ||
       !(url.hostname === '127.0.0.1') || url.username || url.password ||
       url.pathname !== '/' || url.href !== url.origin + '/') throw new Error('Expected loopback origin');
   return url.origin;
