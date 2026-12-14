@@ -1,0 +1,5 @@
+{
+  "id": "110-device-authorization",
+  "title": "Device grant và durable polling schedule",
+  "entrypoints": ["auth.mts", "resource.mts", "device.mts"]
+}
